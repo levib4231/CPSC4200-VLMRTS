@@ -5,7 +5,8 @@ Levi Bates, Veer Patel, and Jonathan Calvert
 | Submission file | Contents |
 |---|---|
 | [Technical report](openra-technical-report.pdf) | Three-page IEEE conference-format report |
-| [Presentation](openra-presentation.pptx) | Editable PowerPoint with speaker notes |
+| [Presentation](openra-presentation.pptx) | Editable PowerPoint with speaker notes and the demo embedded on slide 14 |
+| [Winning 2v2 demo](openra-gemma-2v2-demo.mp4) | 38-second tactical view reconstructed from replay orders and match observations |
 | [Winning replay](openra-gemma-2v2-win.orarep) | Complete OpenRA match, ending at engine tick 43,273 |
 | [Replay map](vlm-team-doubles-easy-benchmark.oramap) | Exact fixed-faction map used in the replay |
 
@@ -29,7 +30,7 @@ docker run --rm --name openra-gemma-replay \
   openra-team-easy-economy:local /replay-viewer.sh /tmp/openra-gemma-2v2-win.orarep
 ~~~
 
-Open [the local replay viewer](http://127.0.0.1:6080/vnc.html) and select **Connect** if prompted. Stop the viewer with Ctrl+C when finished.
+Open [the local replay viewer](http://127.0.0.1:6080/vnc.html) and select **Connect** if prompted. The team recording can stall at startup because the runner paused and resumed the simulation between advances. Use the [38-second tactical demo](openra-gemma-2v2-demo.mp4) to see key moments from this match. Stop the viewer with Ctrl+C when finished.
 
 ## Run the winning configuration
 
