@@ -115,6 +115,13 @@ class ActionTests(unittest.TestCase):
         action = sanitize_action(Action("BUILD_STRUCTURE", [], structure_type="powr"), state)
         self.assertEqual(action.action, "BUILD_STRUCTURE")
 
+    def test_factory_can_use_delivered_ore_and_still_keep_the_reserve(self) -> None:
+        order = Action("BUILD_STRUCTURE", [], structure_type="weap")
+        state = {"available_production": ["weap"], "economy": {"cash": 2200, "ore": 350}}
+        self.assertEqual(sanitize_action(order, state).action, "BUILD_STRUCTURE")
+        state["production"] = [{"item": "e1", "remaining_cost": 100}]
+        self.assertEqual(sanitize_action(order, state).action, "HOLD")
+
     def test_string_queue_counts_toward_projected_unit_cap(self) -> None:
         state = {"available_production": ["e2"], "economy": {"cash": 10000},
                  "units_summary": [{"id": i, "type": "e1"} for i in range(31)],
@@ -166,6 +173,67 @@ class ActionTests(unittest.TestCase):
         asyncio.run(_issue_action(game, Action("BUILD_STRUCTURE", [], structure_type="powr", target=(4, 5))))
         self.assertEqual(game.calls, [("build_unit", {"unit_type": "e1", "count": 2}),
                                       ("build_and_place", {"building_type": "powr", "cell_x": 4, "cell_y": 5})])
+
+    def test_wait_leaves_orders_alone_and_attack_move_excludes_harvesters(self) -> None:
+        import asyncio
+        from unittest.mock import AsyncMock
+
+        game = AsyncMock()
+        state = {"map": {"width": 32, "height": 32},
+                 "units_summary": [{"id": 1, "can_attack": True}, {"id": 2, "can_attack": False}]}
+        asyncio.run(_issue_action(game, sanitize_action(parse_action('{"action":"WAIT"}'), state)))
+        game.call_tool.assert_not_called()
+        advance = sanitize_action(parse_action('{"action":"ATTACK_MOVE","target":[5,6]}'), state)
+        asyncio.run(_issue_action(game, advance))
+        game.call_tool.assert_awaited_once_with("attack_move", unit_ids="1", target_x=5, target_y=6)
+
+    def test_normalizing_a_valid_attack_preserves_model_attribution(self) -> None:
+        class FakeVlm:
+            def choose(self, state, personality):
+                return Action("ATTACK", [], target_id=3, target=(5, 6)), "raw response"
+
+        state = {"units_summary": [{"id": 1, "can_attack": True}], "enemy_summary": [{"id": 3}]}
+        with tempfile.TemporaryDirectory() as directory:
+            engine = DecisionEngine(FakeVlm(), Path(directory))
+            action = engine.decide(state)
+            row = json.loads(engine.log_path.read_text())
+        self.assertEqual(action, Action("ATTACK", [1], target_id=3))
+        self.assertEqual(row["decision_source"], "vlm")
+        self.assertTrue(row["action_sanitized"])
+
+    def test_refresh_keeps_surviving_attackers_and_waits_if_target_disappears(self) -> None:
+        from run_team import _refresh_tactical_action
+
+        order = Action("ATTACK", [1, 2], target_id=3)
+        state = {"units_summary": [{"id": 2, "can_attack": True}], "enemy_summary": [{"id": 3}]}
+        self.assertEqual(_refresh_tactical_action(order, state), Action("ATTACK", [2], target_id=3))
+        self.assertEqual(_refresh_tactical_action(order, {**state, "enemy_summary": []}).action, "WAIT")
+
+    def test_scout_choice_drives_order_and_next_route_avoids_searched_sector(self) -> None:
+        from unittest.mock import Mock
+        from agent import RCDVLM
+
+        state = {"tick": 200, "map": {"width": 112, "height": 54},
+                 "units_summary": [{"id": i, "can_attack": True, "cell_x": 10, "cell_y": 13}
+                                   for i in range(1, 11)],
+                 "enemy_summary": [{"id": 123, "type": "2tnk.husk", "can_attack": False}]}
+        model = RCDVLM("test", "test", economy_control="bootstrap")
+        model.session.post = Mock()
+        model.session.post.return_value.json.return_value = {
+            "choices": [{"message": {"content": '{"sector":3}'}}]
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            engine = DecisionEngine(model, Path(directory))
+            action = engine.decide(state)
+            first = json.loads(engine.log_path.read_text().splitlines()[0])
+            self.assertEqual(action.action, "ATTACK_MOVE")
+            self.assertEqual(action.target, tuple(first["scout_options"][2]))
+            self.assertEqual(first["decision_source"], "vlm")
+            self.assertEqual(engine.decide({**state, "tick": 300}).action, "WAIT")
+            model.session.post.assert_called_once()
+            engine.decide({**state, "tick": 900})
+            latest = json.loads(engine.log_path.read_text().splitlines()[-1])
+            self.assertNotIn(list(action.target), latest["scout_options"])
 
     def test_decision_log_is_jsonl(self) -> None:
         state = {"units_summary": [], "enemy_summary": []}

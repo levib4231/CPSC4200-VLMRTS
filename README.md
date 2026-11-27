@@ -2,19 +2,21 @@
 
 A constrained VLM agent for Red Alert using [OpenRA-RL](https://openra-rl.dev/). The game runs in the official headless Docker server; the agent receives OpenRA-RL observations over its WebSocket/MCP API and sends native OpenRA orders through the gRPC bridge.
 
-A deterministic bootstrap controller deploys the MCV, builds a minimal base, and trains a small army. The bundled `vlm-singles.oramap` makes the two player slots hostile; the VLM then controls combat and scouting. `bootstrap` uses that controller and disallows VLM economy orders; `hybrid` runs the controller first and permits validated VLM economy orders when it has no bootstrap task; `vlm` disables bootstrap and permits validated VLM economy orders. Its decision space remains intentionally constrained:
+A deterministic bootstrap controller deploys the MCV, builds a base, and replenishes the army and harvesters. The bundled `vlm-singles.oramap` makes the two player slots hostile. In `bootstrap` mode the model receives a compact military observation and commands the army while the script runs production. `hybrid` runs the controller first and permits validated model economy orders when it has no bootstrap task. `vlm` disables bootstrap and permits validated model economy orders from the opening. The decision space remains constrained:
 
 - `ATTACK` — attack a visible enemy actor
+- `ATTACK_MOVE` — advance toward a cell while engaging encountered enemies
 - `MOVE` — move selected units to a map cell
 - `RETREAT` — move selected units to the friendly base
 - `HOLD` — stop selected units
+- `WAIT` — preserve existing orders
 - `BUILD_UNIT`, `BUILD_STRUCTURE`, `DEPLOY` — validated economy orders
 
 ### Personalities and economy safety
 
 The `selfish`, `helpful`, and `balanced` profiles affect both prompts and deterministic fallback. Base defense takes priority within 18 cells. Helpful bots assist explicitly observed allies threatened within 12 cells; balanced bots use 8 cells. Selfish bots prioritize their own forces instead.
 
-Spending requires verified cash, item costs, queued commitments, and a 500-credit reserve. Unknown costs fail closed. Production is capped at 32 projected owned units and five per model order; structures are not subject to the unit cap. Explicit `MOVE`, `RETREAT`, and `HOLD` orders may select owned noncombat units; implicit selections exclude them.
+Spending uses verified cash and ore delivered to the refinery, subtracts queued commitments, and preserves a 500-credit reserve. Unknown costs fail closed. Production is capped at 32 projected owned units and five per model order; structures are not subject to the unit cap. Explicit `MOVE`, `RETREAT`, and `HOLD` orders may select owned noncombat units; implicit selections exclude them.
 
 ### Team play
 
@@ -27,6 +29,10 @@ Installed package evidence: `GameObservation` in `openra_env/generated/rl_bridge
 .venv/bin/python server_extensions/build.py --start
 .venv/bin/python run_team.py --no-vlm --max-seconds 180
 ```
+
+To give the model military control while the script handles the economy, start a fresh team container and run `.venv/bin/python run_team.py --economy-control bootstrap --realtime --max-seconds 900`.
+
+When at least ten combat units are available and no enemies are visible, the model chooses a sector to scout. The agent offers less recently visited sectors based on observed friendly positions, issues the model's choice as an attack-move, and leaves it active until contact, arrival, or a route timeout. In combat, the model defaults to attack-move and can focus a specific armed threat with a direct attack. Wrecks neither appear as tactical targets nor interrupt scouting.
 
 A deterministic 2v2 completed with both controlled players losing at tick 15775. Native cross-owner/allied-attack rejection and shared observation ticks were tested. This is not a VLM performance result. See the extension documentation for model mode, lifecycle, security, and opt-in live tests.
 
@@ -127,7 +133,7 @@ OpenRA-RL keeps game ticks and agent decisions decoupled. The agent does not blo
 
 ## Outputs
 
-Each run writes `runs/<timestamp>/events.jsonl` containing game states, proposed and sanitized actions, decision source (`vlm`, `vlm_rejected`, or `fallback`), observation counts, order results, model latency, and errors. A model decision is not proof that its order executed: check `action_deferred` and `step.action_result` too. Fallback-completed games are not successful VLM-control tests. The file contains no API credentials. The default bundled map is installed in the local Docker server before reset; newer servers also receive map data at reset.
+Each run writes `runs/<timestamp>/events.jsonl` containing game states, proposed and sanitized actions, decision source, observation counts, order results, model latency, and errors. The `vlm` source includes valid model goals adjusted by the validator, such as expanding an implicit army selection. `vlm_rejected` marks a changed action type or attack target. `fallback` identifies a deterministic tactical decision. `scripted` identifies a wait while the economy controller trains the first combat units. To count engine-accepted model orders in the real-time team runner, match a `team_action_queued` result with `queued: true` and source `vlm` to a successful `team_advance` for the same player and turn. The file contains no API credentials. The default bundled map is installed in the local Docker server before reset; newer servers also receive map data at reset.
 
 ## Tests
 

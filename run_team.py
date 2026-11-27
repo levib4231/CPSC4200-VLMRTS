@@ -6,13 +6,26 @@ import asyncio
 import copy
 import os
 import time
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from agent import (Action, BootstrapController, DecisionEngine, PERSONALITIES, RCDVLM, _defer_vlm_economy,
-                   _issue_action, _load_credentials, sanitize_action)
+                   _enemy_ids, _friendly_ids, _issue_action, _load_credentials, sanitize_action)
 from team_client import TeamActionRejected, TeamCoordinator
+
+
+def _refresh_tactical_action(action: Action, state: dict[str, Any]) -> Action:
+    if action.action == "ATTACK" and action.target_id not in _enemy_ids(state):
+        return Action("WAIT", [], reason="attack target is no longer visible")
+    if action.unit_ids:
+        owned = set(_friendly_ids(state))
+        surviving = [unit_id for unit_id in action.unit_ids if unit_id in owned]
+        if not surviving:
+            return Action("WAIT", [], reason="selected units are no longer available")
+        action = replace(action, unit_ids=surviving)
+    return sanitize_action(action, state)
 
 
 async def run_team_realtime(args: argparse.Namespace, coordinator: TeamCoordinator,
@@ -24,6 +37,7 @@ async def run_team_realtime(args: argparse.Namespace, coordinator: TeamCoordinat
     pending: dict[str, asyncio.Task[Action]] = {}
     ready: dict[str, tuple[Action, dict[str, Any]]] = {}
     started, turns = time.monotonic(), 0
+    stop_event = None
 
     for player, state in states.items():
         engines[player].log({"event": "game_started", "player_id": player, "state": state,
@@ -31,8 +45,10 @@ async def run_team_realtime(args: argparse.Namespace, coordinator: TeamCoordinat
 
     while not all(bool(state.get("done")) for state in states.values()):
         if args.max_seconds > 0 and time.monotonic() - started >= args.max_seconds:
+            stop_event = "time_limit"
             break
         if args.max_turns > 0 and turns >= args.max_turns:
+            stop_event = "turn_limit"
             break
 
         for player, task in list(pending.items()):
@@ -79,12 +95,14 @@ async def run_team_realtime(args: argparse.Namespace, coordinator: TeamCoordinat
             else:
                 if decision_ready:
                     action, decision_feedback = ready.pop(player)
-                    current_action = sanitize_action(action, state)
+                    current_action = (_refresh_tactical_action(action, state)
+                                      if action.action in {"ATTACK", "ATTACK_MOVE", "MOVE", "RETREAT", "HOLD"}
+                                      else sanitize_action(action, state))
                     if current_action != action:
                         decision_feedback = dict(decision_feedback)
                         decision_feedback.update({
                             "submitted_action": current_action.__dict__,
-                            "validation": "rejected",
+                            "validation": "adjusted" if current_action.action == action.action else "rejected",
                             "validation_reason": current_action.reason,
                         })
                     action = current_action
@@ -111,6 +129,7 @@ async def run_team_realtime(args: argparse.Namespace, coordinator: TeamCoordinat
             engines[player].log({"event": "team_action_queued", "player_id": player,
                                  "turn": turns, "tick": state["tick"], "action": action.__dict__,
                                  "action_result": action_result,
+                                 "decision_source": decision_feedback.get("decision_source"),
                                  "decision_pending": not decision_ready,
                                  "bootstrap_active": bool(bootstrap_result)})
 
@@ -141,6 +160,9 @@ async def run_team_realtime(args: argparse.Namespace, coordinator: TeamCoordinat
         if states[player].get("done"):
             engine.log({"event": "game_finished", "player_id": player,
                         "result": states[player]["result"], "tick": states[player]["tick"],
+                        "turns": turns, "realtime": True})
+        elif stop_event:
+            engine.log({"event": stop_event, "player_id": player, "tick": states[player]["tick"],
                         "turns": turns, "realtime": True})
     print({"result": {p: s["result"] for p, s in states.items()},
            "tick": next(iter(states.values()))["tick"], "turns": turns, "realtime": True})
@@ -242,7 +264,10 @@ def main(argv: list[str] | None = None) -> int:
     if len(personalities) == 1: personalities *= len(players)
     if len(personalities) != len(players): parser.error("provide one personality per player")
     output = args.output_dir or Path("runs") / ("team_" + datetime.now().strftime("%Y%m%d_%H%M%S"))
-    vlm = None if args.no_vlm else RCDVLM(_load_credentials(), args.model, args.base_url, args.request_timeout)
+    vlm = None if args.no_vlm else RCDVLM(
+        _load_credentials(), args.model, args.base_url, args.request_timeout,
+        economy_control=args.economy_control,
+    )
     engines = {player: DecisionEngine(vlm, output / player, personalities[i], args.economy_control) for i, player in enumerate(players)}
     coordinator = TeamCoordinator(args.grpc_address, args.session_id, expected_players=players)
     try: return asyncio.run(run_team(args, coordinator, engines))

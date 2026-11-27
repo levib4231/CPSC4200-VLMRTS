@@ -285,15 +285,17 @@ class TeamPlayerAdapter:
             return result
         if name == "deploy_unit":
             return self.coordinator.command(self.player_id, "DEPLOY", actor_id=int(kwargs["unit_id"]))
-        if name in {"attack_target", "move_units", "stop_units"}:
+        if name in {"attack_target", "attack_move", "move_units", "stop_units"}:
             raw_ids = kwargs.get("unit_ids", "")
             ids = [int(x) for x in raw_ids.split(",") if x.strip()] if isinstance(raw_ids, str) else [int(x) for x in raw_ids]
-            action = {"attack_target": "ATTACK", "move_units": "MOVE", "stop_units": "STOP"}[name]
+            action = {"attack_target": "ATTACK", "attack_move": "ATTACK_MOVE",
+                      "move_units": "MOVE", "stop_units": "STOP"}[name]
             result = {"queued": True}
             for actor in ids:
                 fields: dict[str, Any] = {"actor_id": actor}
                 if action == "ATTACK": fields["target_actor_id"] = int(kwargs["target_actor_id"])
-                if action == "MOVE": fields.update(target_x=int(kwargs["target_x"]), target_y=int(kwargs["target_y"]))
+                if action in {"MOVE", "ATTACK_MOVE"}:
+                    fields.update(target_x=int(kwargs["target_x"]), target_y=int(kwargs["target_y"]))
                 result = self.coordinator.command(self.player_id, action, **fields)
                 if result.get("error"): return result
             return result

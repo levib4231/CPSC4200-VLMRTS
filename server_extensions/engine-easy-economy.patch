@@ -1,0 +1,190 @@
+diff --git a/OpenRA.Mods.Common/Traits/Player/ActionHandler.cs b/OpenRA.Mods.Common/Traits/Player/ActionHandler.cs
+index f12746b..87ff13e 100644
+--- a/OpenRA.Mods.Common/Traits/Player/ActionHandler.cs
++++ b/OpenRA.Mods.Common/Traits/Player/ActionHandler.cs
+@@ -22,11 +22,13 @@ public sealed class ActionHandler
+ 	{
+ 		readonly World world;
+ 		readonly Player player;
++		readonly bool tacticsOnly;
+ 
+-		public ActionHandler(World world, Player player)
++		public ActionHandler(World world, Player player, bool tacticsOnly = false)
+ 		{
+ 			this.world = world;
+ 			this.player = player;
++			this.tacticsOnly = tacticsOnly;
+ 		}
+ 
+ 		public void ProcessAction(RLProto.AgentAction agentAction, IBot bot)
+@@ -57,6 +59,13 @@ public bool ValidateAction(RLProto.AgentAction action, out string error)
+ 
+ 		bool ValidateCommand(RLProto.Command command, out string error)
+ 		{
++			if (tacticsOnly && command.Action is not (RLProto.ActionType.NoOp or RLProto.ActionType.Move
++				or RLProto.ActionType.AttackMove or RLProto.ActionType.Attack or RLProto.ActionType.Stop))
++			{
++				error = $"{command.Action} belongs to the native Easy economy controller";
++				return false;
++			}
++
+ 			var requiresSubject = command.Action is RLProto.ActionType.Move
+ 				or RLProto.ActionType.AttackMove or RLProto.ActionType.Attack or RLProto.ActionType.Stop
+ 				or RLProto.ActionType.Harvest or RLProto.ActionType.Deploy or RLProto.ActionType.Sell
+@@ -78,6 +87,12 @@ or RLProto.ActionType.SetStance or RLProto.ActionType.EnterTransport or RLProto.
+ 					error = $"actor {command.ActorId} is not owned by {player.InternalName}";
+ 					return false;
+ 				}
++
++				if (tacticsOnly && (!subject.Info.HasTraitInfo<AttackBaseInfo>() || subject.Info.HasTraitInfo<BuildingInfo>()))
++				{
++					error = $"actor {command.ActorId} is not a combat unit";
++					return false;
++				}
+ 			}
+ 
+ 			if (command.Action == RLProto.ActionType.Attack && command.TargetActorId != 0)
+diff --git a/OpenRA.Mods.Common/Traits/Player/ExternalBotBridge.cs b/OpenRA.Mods.Common/Traits/Player/ExternalBotBridge.cs
+index 6c2ea4f..9733cbb 100644
+--- a/OpenRA.Mods.Common/Traits/Player/ExternalBotBridge.cs
++++ b/OpenRA.Mods.Common/Traits/Player/ExternalBotBridge.cs
+@@ -95,6 +95,7 @@ public sealed class ExternalBotBridge : ITick, IBot, INotifyCreated, IWorldLoade
+ 		ObservationSerializer observationSerializer;
+ 		ActionHandler actionHandler;
+ 		readonly List<Player> controlledPlayers = new();
++		readonly bool nativeEasyEconomy = Environment.GetEnvironmentVariable("RL_EASY_ECONOMY") == "1";
+ 		volatile bool teamReady;
+ 		string teamInitializationError;
+ 		readonly Dictionary<Player, ObservationSerializer> teamObservationSerializers = new();
+@@ -268,7 +269,7 @@ public void Activate(Player p)
+ 			controlledPlayers.Clear();
+ 			controlledPlayers.Add(player);
+ 			observationSerializer = new ObservationSerializer(world, player, episodeId);
+-			actionHandler = new ActionHandler(world, player);
++			actionHandler = new ActionHandler(world, player, nativeEasyEconomy);
+ 			teamObservationSerializers.Clear();
+ 			foreach (var controlledPlayer in controlledPlayers)
+ 				teamObservationSerializers.Add(controlledPlayer,
+@@ -570,14 +571,14 @@ void ITick.Tick(Actor self)
+ 					// hidden/allied attack target cannot leave a partially applied team action.
+ 					foreach (var batch in teamActions)
+ 					{
+-						var handler = new ActionHandler(world, batch.Player);
++						var handler = new ActionHandler(world, batch.Player, nativeEasyEconomy);
+ 						if (!handler.ValidateAction(batch.Action, out var error))
+ 							throw new RpcException(new Status(StatusCode.InvalidArgument,
+ 								$"Invalid command for {batch.Player.InternalName}: {error}"));
+ 					}
+ 
+ 					foreach (var batch in teamActions)
+-						new ActionHandler(world, batch.Player).ProcessAction(batch.Action, this);
++						new ActionHandler(world, batch.Player, nativeEasyEconomy).ProcessAction(batch.Action, this);
+ 
+ 					fastAdvanceStartTick = world.WorldTick;
+ 					pendingFastAdvanceTarget = world.WorldTick + pendingTeamTicks;
+@@ -1117,7 +1118,12 @@ void IWorldLoaded.WorldLoaded(World w, WorldRenderer wr)
+ 			if (!IsEnabled)
+ 				return;
+ 
+-			try { InitializeTeamPlayers(); }
++			try
++			{
++				InitializeTeamPlayers();
++				if (nativeEasyEconomy)
++					ActivateNativeEasyEconomy();
++			}
+ 			catch (Exception e) { teamInitializationError = e.Message; }
+ 			finally { teamReady = true; }
+ 		}
+@@ -1143,6 +1149,27 @@ void InitializeTeamPlayers()
+ 			}
+ 		}
+ 
++		void ActivateNativeEasyEconomy()
++		{
++			// Activate the existing Easy bot driver without changing the slot's bot type.
++			// The separate condition enables only its economic modules.
++			var economies = controlledPlayers.Select(controlled =>
++			{
++				var bot = controlled.PlayerActor.TraitsImplementing<IBot>()
++					.SingleOrDefault(candidate => candidate.Info.Type == "easy");
++				if (bot == null)
++					throw new InvalidOperationException($"Native Easy economy is unavailable for '{controlled.InternalName}'.");
++
++				return (Player: controlled, Bot: bot);
++			}).ToArray();
++
++			foreach (var (controlled, bot) in economies)
++			{
++				controlled.PlayerActor.GrantCondition("enable-rl-easy-economy");
++				bot.Activate(controlled);
++			}
++		}
++
+ 		async Task WaitTeamReady(CancellationToken ct)
+ 		{
+ 			while (!teamReady)
+diff --git a/mods/ra/rules/ai.yaml b/mods/ra/rules/ai.yaml
+index 27534b8..82aaaa6 100644
+--- a/mods/ra/rules/ai.yaml
++++ b/mods/ra/rules/ai.yaml
+@@ -42,7 +42,7 @@ Player:
+ 		Condition: enable-naval-ai
+ 		Bots: naval
+ 	ResourceMapBotModule:
+-		RequiresCondition: enable-rush-ai || enable-normal-ai || enable-turtle-ai || enable-easy-ai || enable-medium-ai
++		RequiresCondition: enable-rush-ai || enable-normal-ai || enable-turtle-ai || enable-easy-ai || enable-medium-ai || enable-rl-easy-economy
+ 		ResourceCreatorTypes: mine, gmine
+ 		ValuableResourceTypes: Ore, Gems
+ 		HarvesterTypes: harv
+@@ -105,7 +105,7 @@ Player:
+ 		RefineryTypes: proc
+ 		InitialHarvesters: 1
+ 	HarvesterBotModule@easy:
+-		RequiresCondition: enable-easy-ai
++		RequiresCondition: enable-easy-ai || enable-rl-easy-economy
+ 		HarvesterTypes: harv
+ 		RefineryTypes: proc
+ 		InitialHarvesters: 2
+@@ -163,7 +163,7 @@ Player:
+ 			pbox: 5000
+ 			gun: 8000
+ 	BaseBuilderBotModule@easy:
+-		RequiresCondition: enable-easy-ai
++		RequiresCondition: enable-easy-ai || enable-rl-easy-economy
+ 		MinimumExcessPower: 0
+ 		MaximumExcessPower: 150
+ 		ExcessPowerIncrement: 30
+@@ -503,12 +503,12 @@ Player:
+ 			tsla: 21000
+ 			kenn: 4000
+ 	PowerDownBotModule:
+-		RequiresCondition: enable-rush-ai || enable-normal-ai || enable-turtle-ai || enable-naval-ai || enable-easy-ai || enable-medium-ai
++		RequiresCondition: enable-rush-ai || enable-normal-ai || enable-turtle-ai || enable-naval-ai || enable-easy-ai || enable-medium-ai || enable-rl-easy-economy
+ 		PowerDownTypes: dome,tsla,mslo,agun,sam
+ 	BuildingRepairBotModule:
+ 		RequiresCondition: enable-rush-ai || enable-normal-ai || enable-turtle-ai || enable-naval-ai || enable-medium-ai
+ 	BuildingRepairBotModule@easy:
+-		RequiresCondition: enable-easy-ai
++		RequiresCondition: enable-easy-ai || enable-rl-easy-economy
+ 		RepairAllBuildingsCoolDown: 500
+ 	SquadManagerBotModule@beginner:
+ 		RequiresCondition: enable-beginner-ai
+@@ -570,7 +570,7 @@ Player:
+ 		ConstructionYardTypes: fact
+ 		McvFactoryTypes: weap
+ 	McvExpansionManagerBotModule@easy:
+-		RequiresCondition: enable-easy-ai
++		RequiresCondition: enable-easy-ai || enable-rl-easy-economy
+ 		McvTypes: mcv
+ 		ConstructionYardTypes: fact
+ 		McvFactoryTypes: weap
+@@ -617,7 +617,7 @@ Player:
+ 			harv: 2
+ 		ProductionMinCashRequirement: 1000
+ 	UnitBuilderBotModule@easy:
+-		RequiresCondition: enable-easy-ai
++		RequiresCondition: enable-easy-ai || enable-rl-easy-economy
+ 		UnitsToBuild:
+ 			e1: 60
+ 			e2: 15

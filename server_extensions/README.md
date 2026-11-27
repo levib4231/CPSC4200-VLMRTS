@@ -27,6 +27,21 @@ export RCD_LLM_API_KEY='your-key'  # Or set VLM_ENV_FILE externally.
 
 `--personality` entries correspond to `--players` order, default `Multi1,Multi2`. One coordinator gathers each player's decision, submits one batch, and advances the shared world once. `--no-vlm` uses the personality-specific deterministic policies; it is not evidence of successful model calls.
 
+### Native Easy economy
+
+Set `RL_EASY_ECONOMY=1` on a team server to enable OpenRA's Easy building, harvesting, production, and base upkeep modules for both controlled slots. The economy patch leaves the Easy squad manager disabled on those slots. The bridge accepts external orders for owned combat units and rejects external production and harvester commands. Opponent slots still use their full configured bot.
+
+```bash
+.venv/bin/python server_extensions/build.py --image openra-team-easy-economy:local
+docker run -d --rm --name openra-team-easy-economy -e RL_EASY_ECONOMY=1 \
+  -p 127.0.0.1:9999:9999 openra-team-easy-economy:local \
+  Launch.Map=vlm-team-doubles.oramap \
+  Launch.Bots=Multi1:rl-agent,Multi2:dummy,Multi0:easy,Multi3:easy
+.venv/bin/python run_team.py --no-bootstrap --economy-control bootstrap --realtime --max-seconds 900
+```
+
+Use `--no-vlm` with the same runner arguments on a fresh match to compare scripted tactics. To check the handoff on a fresh native-economy match, set `OPENRA_EASY_ECONOMY_TEST=1` alongside `OPENRA_TEAM_LIVE_TEST=1` when running the team live suite.
+
 ## Match lifecycle
 
 Each engine container hosts one match. `run_team.py` attaches to that match rather than resetting it. The engine exits after game over, finalizing its replay. For a fresh match, use `docker restart openra-team-server`, wait for startup, then run the coordinator again. The build helper refuses a duplicate container name rather than deleting an existing match.

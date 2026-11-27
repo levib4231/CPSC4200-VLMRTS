@@ -57,3 +57,37 @@ class LiveTeamTests(unittest.TestCase):
         with self.assertRaises(self.grpc.RpcError) as caught:
             self.client.stub.TeamAdvance(request, timeout=10)
         self.assertEqual(caught.exception.code(), self.grpc.StatusCode.PERMISSION_DENIED)
+
+    @unittest.skipUnless(os.getenv("OPENRA_EASY_ECONOMY_TEST") == "1", "requires RL_EASY_ECONOMY=1 on a fresh team server")
+    def test_native_easy_economy_has_exclusive_production_and_harvester_control(self):
+        states = self.states
+        for _ in range(100):
+            if all(
+                {"fact", "proc"}.issubset(state["building_types"])
+                and any(unit["type"] == "harv" for unit in state["units_summary"])
+                and any(unit["can_attack"] for unit in state["units_summary"])
+                for state in states.values()
+            ):
+                break
+            states = self.client.advance(50)
+        else:
+            self.fail("Easy did not establish both economies and train combat units without client orders")
+
+        def request(command):
+            return self.pb.TeamAdvanceRequest(ticks=1, player_actions=[
+                self.pb.TeamPlayerAction(player_id="Multi1", action=self.pb.AgentAction(commands=[command]))])
+
+        units = states["Multi1"]["units_summary"]
+        harvester = next(unit["id"] for unit in units if unit["type"] == "harv")
+        for command, reason in (
+            (self.pb.Command(action=self.pb.TRAIN, item_type="e1"), "native Easy economy"),
+            (self.pb.Command(action=self.pb.STOP, actor_id=harvester), "not a combat unit"),
+        ):
+            with self.assertRaises(self.grpc.RpcError) as caught:
+                self.client.stub.TeamAdvance(request(command), timeout=10)
+            self.assertEqual(caught.exception.code(), self.grpc.StatusCode.INVALID_ARGUMENT)
+            self.assertIn(reason, caught.exception.details())
+
+        soldier = next(unit["id"] for unit in units if unit["can_attack"])
+        response = self.client.stub.TeamAdvance(request(self.pb.Command(action=self.pb.STOP, actor_id=soldier)), timeout=10)
+        self.assertGreater(response.tick, states["Multi1"]["tick"])

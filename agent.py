@@ -25,7 +25,19 @@ DEFAULT_MODEL = "qwen3-omni-30b-a3b"
 DEFAULT_SERVER_URL = "http://127.0.0.1:8000"
 DEFAULT_MAP = "vlm-singles.oramap"
 BUNDLED_MAP = Path(__file__).resolve().parent / "maps" / DEFAULT_MAP
-ALLOWED_ACTIONS = {"ATTACK", "MOVE", "RETREAT", "HOLD", "BUILD_UNIT", "BUILD_STRUCTURE", "DEPLOY"}
+ALLOWED_ACTIONS = {"ATTACK", "ATTACK_MOVE", "MOVE", "RETREAT", "HOLD", "WAIT", "BUILD_UNIT", "BUILD_STRUCTURE", "DEPLOY"}
+MILITARY_PROMPT = """Command one Red Alert army. Production is handled separately. Return one JSON action.
+In combat, default to {"action":"ATTACK_MOVE","target":[20,30]}. Use a visible enemy's cell or a nearby
+position that lets the army engage. Keep the army moving and fighting along the route.
+Enemy rows are [id, type, cell, hp, armed]. Defend your base when threatened and press live enemy units
+or production buildings when you can. Ignore wrecks (types ending in .husk).
+Use {"action":"ATTACK","target_id":123} only to focus an armed enemy that urgently threatens your base.
+Use {"action":"RETREAT"} to pull back from an unfavorable fight or {"action":"WAIT"} to keep a good order.
+"""
+SCOUT_PROMPT = """Scout for remaining enemy units and buildings in Red Alert. Choose one numbered sector from
+the supplied list. The army will attack-move there. Prefer a fresh sector close enough to reach.
+Respond with exactly one JSON object such as {"sector":1}. Choose a sector on every scouting call.
+"""
 PERSONALITIES = {"selfish", "helpful", "balanced"}
 PERSONALITY_PROFILES = {
     "selfish": {"ally_threat_radius": 0.0, "own_base_priority_radius": 18.0, "retreat_when_unthreatened": True},
@@ -176,10 +188,16 @@ def _friendly_ids(state: Mapping[str, Any]) -> list[int]:
     return [value for item in _own_units(state) if (value := _unit_id(item)) is not None]
 
 
-def _economy_cash(state: Mapping[str, Any]) -> float | None:
+def _spendable_credits(state: Mapping[str, Any]) -> float | None:
     economy = state.get("economy")
     cash = economy.get("cash") if isinstance(economy, Mapping) else state.get("cash", state.get("money"))
-    return float(cash) if isinstance(cash, (int, float)) and not isinstance(cash, bool) else None
+    ore = economy.get("ore", 0) if isinstance(economy, Mapping) else 0
+    if not isinstance(cash, (int, float)) or isinstance(cash, bool) or not math.isfinite(cash) or cash < 0:
+        return None
+    # OpenRA spends ore already delivered to the refinery before spending cash.
+    if isinstance(ore, (int, float)) and not isinstance(ore, bool) and math.isfinite(ore) and ore > 0:
+        return cash + ore
+    return cash
 
 
 def _item_cost(action: Action, state: Mapping[str, Any]) -> int | None:
@@ -196,7 +214,7 @@ def _item_cost(action: Action, state: Mapping[str, Any]) -> int | None:
         return None
 
 
-def _enemy_ids(state: Mapping[str, Any]) -> list[int]:
+def _enemy_ids(state: Mapping[str, Any], *, include_wrecks: bool = True) -> list[int]:
     own_team = state.get("team", state.get("team_id"))
     own_player = state.get("player", state.get("player_id"))
     own_owners = {str(item.get("owner")) for item in (_units(state, "units_summary") or _units(state, "units")) if item.get("owner")}
@@ -205,6 +223,8 @@ def _enemy_ids(state: Mapping[str, Any]) -> list[int]:
     seen: set[int] = set()
     for key in ("enemy_summary", "enemy_buildings_summary", "visible_enemies", "visible_enemy_buildings"):
         for item in _units(state, key):
+            if not include_wrecks and str(item.get("type", "")).lower().endswith(".husk"):
+                continue
             team = item.get("team", item.get("team_id"))
             player = item.get("player", item.get("player_id"))
             if team is not None and own_team is not None and team == own_team:
@@ -309,6 +329,8 @@ def fallback_action(state: Mapping[str, Any], personality: str = "balanced") -> 
 
 
 def sanitize_action(action: Action, state: Mapping[str, Any]) -> Action:
+    if action.action == "WAIT":
+        return Action("WAIT", [], reason=action.reason)
     own = _own_units(state)
     by_id = {_unit_id(item): item for item in own if _unit_id(item) is not None}
     enemy = _enemy_ids(state)
@@ -316,7 +338,7 @@ def sanitize_action(action: Action, state: Mapping[str, Any]) -> Action:
         key = action.unit_type if action.action == "BUILD_UNIT" else action.structure_type
         available = {str(value).lower() for value in (state.get("available_production") or [])}
         cost = _item_cost(action, state)
-        cash = _economy_cash(state)
+        cash = _spendable_credits(state)
         # Team observations retain exact remaining costs; legacy MCP exposes
         # only production_items, for which full costs are a conservative bound.
         queued = state.get("production") or state.get("production_items") or []
@@ -368,11 +390,11 @@ def sanitize_action(action: Action, state: Mapping[str, Any]) -> Action:
         chosen = next((i for i in action.unit_ids if i in deployable), None)
         return replace(action, unit_ids=[chosen]) if chosen is not None else Action("HOLD", [], reason="no owned deployable unit")
 
-    if action.action in {"ATTACK", "MOVE", "RETREAT", "HOLD"}:
+    if action.action in {"ATTACK", "ATTACK_MOVE", "MOVE", "RETREAT", "HOLD"}:
         explicit = bool(action.unit_ids)
         if explicit and any(i not in by_id for i in action.unit_ids):
             return Action("HOLD", [], reason="unknown friendly actor id")
-        if action.action == "ATTACK":
+        if action.action in {"ATTACK", "ATTACK_MOVE"}:
             allowed = {i for i, item in by_id.items() if item.get("can_attack", False)}
             selected = [i for i in action.unit_ids if i in allowed] if explicit else list(allowed)
         elif action.action in {"MOVE", "RETREAT"}:
@@ -391,7 +413,7 @@ def sanitize_action(action: Action, state: Mapping[str, Any]) -> Action:
             return replace(action, unit_ids=selected, target_id=target, target=None)
         if action.action == "RETREAT":
             return replace(action, unit_ids=selected, target=_base_target(state), target_id=None)
-        if action.action == "MOVE":
+        if action.action in {"ATTACK_MOVE", "MOVE"}:
             target = action.target or _base_target(state)
             width, height = _map_size(state)
             if width <= 0 or height <= 0 or not all(math.isfinite(v) for v in target):
@@ -415,14 +437,89 @@ def _message_text(payload: Mapping[str, Any]) -> str:
     return str(message.get("reasoning", ""))
 
 
+def _military_observation(state: Mapping[str, Any]) -> dict[str, Any]:
+    own = [unit for unit in _own_units(state) if unit.get("can_attack")]
+    enemy_ids = set(_enemy_ids(state, include_wrecks=False))
+    enemies = {}
+    for key in ("enemy_summary", "visible_enemies", "enemy_buildings_summary", "visible_enemy_buildings"):
+        for unit in _units(state, key):
+            if (unit_id := _unit_id(unit)) in enemy_ids:
+                enemies.setdefault(unit_id, unit)
+    base = _base_target(state)
+    positions = [cell for unit in own if (cell := _cell(unit)) is not None]
+    center = tuple(round(sum(axis) / len(positions)) for axis in zip(*positions)) if positions else base
+    nearby = sorted(enemies.values(), key=lambda unit: min(
+        _distance(unit, {"x": center[0], "y": center[1]}),
+        _distance(unit, {"x": base[0], "y": base[1]}),
+    ))
+    army = {}
+    for unit in own:
+        kind = str(unit.get("type") or "unknown")
+        army[kind] = army.get(kind, 0) + 1
+    allies = _units(state, "allied_units") or _units(state, "allies_summary")
+    return {
+        "army": army,
+        "army_cell": center,
+        "enemies": [(_unit_id(unit), unit.get("type"), _cell(unit), unit.get("hp"),
+                     bool(unit.get("can_attack"))) for unit in nearby[:10]],
+        "allied_cells": list(dict.fromkeys(cell for unit in allies if (cell := _cell(unit)) is not None))[:6],
+        "base_cell": base,
+        "map_size": _map_size(state),
+    }
+
+
+class ScoutSearch:
+    """Offer new scouting destinations from observed friendly ground positions."""
+
+    def __init__(self) -> None:
+        self.visited: dict[tuple[int, int], int] = {}
+        self.route: tuple[int, int] | None = None
+        self.route_until = 0
+
+    def options(self, state: Mapping[str, Any], army: list[int]) -> list[tuple[int, int]]:
+        width, height = _map_size(state)
+        if width < 8 or height < 5:
+            return []
+        tick = int(state.get("tick", 0))
+        cells = [(int(width * (col + 0.5) / 8), int(height * (row + 0.5) / 5))
+                 for col in range(8) for row in range(5)]
+        own_positions = [p for unit in _own_units(state)
+                         if _unit_id(unit) in army and (p := _cell(unit)) is not None]
+        allied_positions = [p for unit in _units(state, "allied_units")
+                            if unit.get("can_attack") and (p := _cell(unit)) is not None]
+        friendly_positions = own_positions + allied_positions
+        for cell in cells:
+            if any(math.dist(cell, p) <= 5 for p in friendly_positions):
+                self.visited[cell] = tick
+        if _enemy_ids(state, include_wrecks=False):
+            self.route = None
+            return []
+        if self.route is not None and tick < self.route_until:
+            if not any(math.dist(self.route, p) <= 5 for p in own_positions):
+                return []
+        self.route = None
+        if len(army) < 10:
+            return []
+        direction = _scout_target(state)
+        return sorted(cells, key=lambda cell: (self.visited.get(cell, -1), math.dist(cell, direction)))[:6]
+
+    def follow(self, action: Action, tick: int) -> None:
+        if action.target is not None:
+            self.route = (round(action.target[0]), round(action.target[1]))
+            self.visited[self.route] = tick
+            self.route_until = tick + 650
+
+
 class RCDVLM:
-    def __init__(self, api_key: str, model: str, base_url: str = RCD_BASE_URL, timeout: float = 45.0) -> None:
+    def __init__(self, api_key: str, model: str, base_url: str = RCD_BASE_URL,
+                 timeout: float = 45.0, *, economy_control: str = "vlm") -> None:
         self.api_key = api_key
         self.model = model
         root = base_url.rstrip("/")
         self.url = root if root.endswith("/chat/completions") else root + "/chat/completions"
         self.timeout = timeout
         self.session = requests.Session()
+        self.military_only = economy_control == "bootstrap"
 
     def choose(self, state: Mapping[str, Any], personality: str = "balanced",
                feedback: Mapping[str, Any] | None = None) -> tuple[Action, str]:
@@ -432,30 +529,37 @@ class RCDVLM:
             "balanced": "Defend own base within 18 cells; otherwise help explicitly observed allies threatened within 8 cells."
         }[personality]
         feedback_text = ""
-        if feedback:
+        if feedback and not self.military_only:
             compact = {key: feedback[key] for key in (
                 "requested_action", "submitted_action", "validation", "queue_result",
                 "bootstrap_result", "advance_result", "model_error", "llm_response"
             ) if key in feedback}
             feedback_text = (
-                "\\nLatest feedback for the previous order (use current state as authoritative; "
-                "do not repeat a rejected order):\\n"
+                "\nLatest feedback for the previous order (use current state as authoritative; "
+                "do not repeat a rejected order):\n"
                 + json.dumps(compact, separators=(",", ":"), sort_keys=True, default=str)
             )
+        scout_options = state.get("scout_options")
+        system_prompt = MILITARY_PROMPT if self.military_only else SYSTEM_PROMPT
         prompt = (
-            f"Personality: {guidance}\\n"
+            f"Personality: {guidance}\n"
             "Structured OpenRA-RL game state (authoritative for actor ids and map cells):\n"
-            + json.dumps(state, separators=(",", ":"), sort_keys=True)
+            + json.dumps(_military_observation(state) if self.military_only else state,
+                         separators=(",", ":"), sort_keys=True)
             + feedback_text
             + "\nReturn the JSON action now."
         )
+        if scout_options:
+            system_prompt = SCOUT_PROMPT
+            prompt = json.dumps({"army_cell": _military_observation(state)["army_cell"],
+                                 "sectors": dict(enumerate(scout_options, 1))}, separators=(",", ":"))
         request = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": prompt},
             ],
-            "max_tokens": 2048,
+            "max_tokens": 96 if self.military_only else 2048,
             "temperature": 0.1,
             "response_format": {"type": "json_object"},
             "extra_body": {"chat_template_kwargs": {"enable_thinking": False}},
@@ -466,7 +570,14 @@ class RCDVLM:
         payload = response.json()
         text = _message_text(payload)
         try:
-            action = parse_action(text)
+            if scout_options:
+                sector = _json_from_text(text).get("sector")
+                if type(sector) is not int or not 1 <= sector <= len(scout_options):
+                    raise ActionParseError("scouting response must select a supplied sector number")
+                action = Action("ATTACK_MOVE", [], target=scout_options[sector - 1],
+                                reason="model-selected scouting destination")
+            else:
+                action = parse_action(text)
         except Exception as exc:
             choices = payload.get("choices") or []
             choice = choices[0] if choices and isinstance(choices[0], Mapping) else {}
@@ -485,7 +596,6 @@ class BootstrapController:
     """
 
     def __init__(self) -> None:
-        self.training_targets = {"e1": 6, "1tnk": 4}
         self.last_deploy_attempt_tick = -10_000
         self.retry_after_tick = 0
 
@@ -526,36 +636,41 @@ class BootstrapController:
             return None
 
         barracks = next((name for name in ("tent", "barr") if name in buildings), None)
-        cash = _economy_cash(state)
+        cash = _spendable_credits(state)
         if cash is None or cash < MIN_SPEND_RESERVE:
             return None
 
-        if "powr" not in buildings and "powr" not in production and "powr" in available and sanitize_action(Action("BUILD_STRUCTURE", [], structure_type="powr"), state).action == "BUILD_STRUCTURE":
-            result = await game.call_tool("build_and_place", building_type="powr")
+        economy = state.get("economy") or {}
+        tank = next((name for name in ("3tnk", "2tnk", "1tnk") if name in available), None)
+        building = None
+        if "powr" not in buildings or economy.get("power_drained", 0) > economy.get("power_provided", 0):
+            building = "powr"
+        elif "proc" not in buildings:
+            building = "proc"
+        elif barracks is None:
+            building = next((name for name in ("tent", "barr") if name in available), None)
+        elif "weap" not in buildings:
+            building = "weap"
+        elif tank is None and "fix" not in buildings:
+            building = "fix"
+        if building and building not in production and sanitize_action(
+            Action("BUILD_STRUCTURE", [], structure_type=building), state
+        ).action == "BUILD_STRUCTURE":
+            result = await game.call_tool("build_and_place", building_type=building)
             self._record_result(tick, result)
-            return {"phase": "build_base", "building": "powr", "result": result}
-        if barracks is None:
-            barracks_type = next((name for name in ("tent", "barr") if name in available), None)
-            if barracks_type and barracks_type not in production and sanitize_action(Action("BUILD_STRUCTURE", [], structure_type=barracks_type), state).action == "BUILD_STRUCTURE":
-                result = await game.call_tool("build_and_place", building_type=barracks_type)
-                self._record_result(tick, result)
-                return {"phase": "build_base", "building": barracks_type, "result": result}
-            return None
-        if "proc" not in buildings and "proc" not in production and "proc" in available and sanitize_action(Action("BUILD_STRUCTURE", [], structure_type="proc"), state).action == "BUILD_STRUCTURE":
-            result = await game.call_tool("build_and_place", building_type="proc")
-            self._record_result(tick, result)
-            return {"phase": "build_base", "building": "proc", "result": result}
-        if "weap" not in buildings and "weap" not in production and "weap" in available and sanitize_action(Action("BUILD_STRUCTURE", [], structure_type="weap"), state).action == "BUILD_STRUCTURE":
-            result = await game.call_tool("build_and_place", building_type="weap")
-            self._record_result(tick, result)
-            return {"phase": "build_base", "building": "weap", "result": result}
+            return {"phase": "build_base", "building": building, "result": result}
 
-        own_units = _units(state, "units_summary")
-        for item_type, target_count in self.training_targets.items():
-            count = sum(1 for unit in own_units if unit.get("type") == item_type)
-            if len(own_units) >= MAX_OWN_UNITS:
-                return None
-            if count >= target_count or item_type in production or item_type not in available:
+        harvesters = sum(unit.get("type") == "harv" for unit in units)
+        if "harv" in available and "harv" not in production and harvesters < 2:
+            # Save for sustained income while keeping a small defensive force.
+            targets = (("harv", 2), ("e1", 6))
+        elif building in {"weap", "fix"} and building in available and building not in production:
+            targets = (("e1", 6),)
+        else:
+            targets = (("harv", 2), ("e1", 6), (tank, 9), ("e3", 8), ("e1", 12))
+        for item_type, target_count in targets:
+            count = sum(1 for unit in units if unit.get("type") == item_type)
+            if item_type is None or count >= target_count or item_type in production or item_type not in available:
                 continue
             if sanitize_action(Action("BUILD_UNIT", [], unit_type=item_type), state).action != "BUILD_UNIT":
                 continue
@@ -579,6 +694,7 @@ class DecisionEngine:
         self.output_dir = output_dir
         self.log_path = output_dir / "events.jsonl"
         self.last_feedback: dict[str, Any] = {}
+        self.scout_search = ScoutSearch()
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
     def log(self, record: Mapping[str, Any]) -> None:
@@ -591,18 +707,31 @@ class DecisionEngine:
         raw_text = ""
         error = None
         response_meta: dict[str, Any] = {}
+        packet = state
+        scout_options = []
+        military_only = self.vlm is not None and self.economy_control == "bootstrap"
+        if military_only:
+            army = _combat_ids(state)
+            scout_options = self.scout_search.options(state, army)
+            if scout_options:
+                packet = {**state, "scout_options": scout_options}
         if self.vlm is None:
             action = fallback_action(state, self.personality)
             source = "fallback"
+        elif military_only and (not army or (not scout_options and not _enemy_ids(state, include_wrecks=False))):
+            action = Action("WAIT", [], reason="maintaining scouting orders or assembling the army")
+            source = "scripted"
         else:
             try:
                 if feedback is None:
-                    action, raw_text = self.vlm.choose(state, self.personality)
+                    action, raw_text = self.vlm.choose(packet, self.personality)
                 else:
-                    action, raw_text = self.vlm.choose(state, self.personality, feedback)
+                    action, raw_text = self.vlm.choose(packet, self.personality, feedback)
                 source = "vlm"
             except Exception as exc:  # keep the episode alive if the model fails
                 action, error = fallback_action(state, self.personality), str(exc)
+                if scout_options:
+                    action = Action("WAIT", [], reason="scouting request failed")
                 response_meta = {
                     "finish_reason": getattr(exc, "llm_finish_reason", None),
                     "usage": getattr(exc, "llm_usage", None),
@@ -610,14 +739,20 @@ class DecisionEngine:
                 source = "fallback"
         proposed_action = action
         action = sanitize_action(action, state)
-        if self.economy_control == "bootstrap" and action.action in {"BUILD_UNIT", "BUILD_STRUCTURE", "DEPLOY"}:
-            action = Action("HOLD", [], reason="economy controlled by bootstrap")
+        if scout_options and source == "vlm" and action.action == "ATTACK_MOVE":
+            self.scout_search.follow(action, int(state.get("tick", 0)))
+        if self.economy_control == "bootstrap" and proposed_action.action in {"BUILD_UNIT", "BUILD_STRUCTURE", "DEPLOY"}:
+            action = Action("WAIT", [], reason="economy controlled by bootstrap")
         sanitized = proposed_action != action
-        decision_source = "vlm_rejected" if sanitized and source == "vlm" else source
+        rejected = proposed_action.action != action.action or (
+            action.action == "ATTACK" and proposed_action.target_id != action.target_id
+        )
+        decision_source = "vlm_rejected" if rejected and source == "vlm" else source
         self.last_feedback = {
             "requested_action": asdict(proposed_action),
             "submitted_action": asdict(action),
-            "validation": "rejected" if sanitized else "accepted",
+            "validation": "rejected" if rejected else "adjusted" if sanitized else "accepted",
+            "decision_source": decision_source,
         }
         if error:
             self.last_feedback["model_error"] = error
@@ -635,6 +770,7 @@ class DecisionEngine:
                 "state": state,
                 "action": asdict(action),
                 "raw_model_response": raw_text[:2000],
+                "scout_options": scout_options,
                 "error": error,
                 "llm_response": response_meta or None,
                 "decision_feedback": self.last_feedback,
@@ -791,6 +927,8 @@ def _suppress_order_during_deploy(action: Action, bootstrap_result: Mapping[str,
 
 
 async def _issue_action(game: Any, action: Action) -> Any:
+    if action.action == "WAIT":
+        return {"note": "existing orders preserved"}
     if action.action == "BUILD_UNIT" and action.unit_type:
         return await game.call_tool("build_unit", unit_type=action.unit_type, count=action.count)
     if action.action == "BUILD_STRUCTURE" and action.structure_type:
@@ -805,9 +943,9 @@ async def _issue_action(game: Any, action: Action) -> Any:
     unit_ids = ",".join(str(unit_id) for unit_id in action.unit_ids)
     if action.action == "ATTACK" and action.target_id is not None:
         return await game.call_tool("attack_target", unit_ids=unit_ids, target_actor_id=action.target_id)
-    if action.action in {"MOVE", "RETREAT"} and action.target is not None:
+    if action.action in {"ATTACK_MOVE", "MOVE", "RETREAT"} and action.target is not None:
         return await game.call_tool(
-            "move_units",
+            "attack_move" if action.action == "ATTACK_MOVE" else "move_units",
             unit_ids=unit_ids,
             target_x=round(action.target[0]),
             target_y=round(action.target[1]),
@@ -909,7 +1047,10 @@ def main(argv: list[str] | None = None) -> int:
     started_server = _ensure_server(args.server_url, args.difficulty, args.start_server)
     del started_server  # The official server is intentionally left running for reuse.
     _configure_local_server(args.server_url, args.map, args.difficulty)
-    vlm = None if args.no_vlm else RCDVLM(_load_credentials(), args.model, args.base_url, args.request_timeout)
+    vlm = None if args.no_vlm else RCDVLM(
+        _load_credentials(), args.model, args.base_url, args.request_timeout,
+        economy_control=args.economy_control,
+    )
     return asyncio.run(run_episode(args, DecisionEngine(vlm, output_dir, args.personality, args.economy_control)))
 
 

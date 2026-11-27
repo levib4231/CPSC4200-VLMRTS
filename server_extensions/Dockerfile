@@ -11,6 +11,8 @@ RUN git apply --check /tmp/engine-team.patch && git apply /tmp/engine-team.patch
 # Grpc.Tools 2.69's Linux ARM64 protoc crashes. Use Debian's native protoc
 # and the matching native C# plugin, rather than emulating the .NET SDK.
 RUN apt-get update && apt-get install -y --no-install-recommends protobuf-compiler && rm -rf /var/lib/apt/lists/*
+COPY server_extensions/engine-easy-economy.patch /tmp/engine-easy-economy.patch
+RUN git apply --check /tmp/engine-easy-economy.patch && git apply /tmp/engine-easy-economy.patch
 RUN ARCH=$( [ "$(dpkg --print-architecture)" = "arm64" ] && echo arm64 || echo x64 ) && \
     dotnet build -c Release -nologo -p:TargetPlatform=unix-generic \
     -p:Protobuf_ProtocFullPath=/usr/bin/protoc \
