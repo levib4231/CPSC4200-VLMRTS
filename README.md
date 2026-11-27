@@ -2,6 +2,8 @@
 
 A constrained VLM agent for Red Alert using [OpenRA-RL](https://openra-rl.dev/). The game runs in the official headless Docker server; the agent receives OpenRA-RL observations over its WebSocket/MCP API and sends native OpenRA orders through the gRPC bridge.
 
+The [CPSC 4420 final submission](deliverables/) includes the technical report, presentation, winning 2v2 replay, and exact map.
+
 A deterministic bootstrap controller deploys the MCV, builds a base, and replenishes the army and harvesters. The bundled `vlm-singles.oramap` makes the two player slots hostile. In `bootstrap` mode the model receives a compact military observation and commands the army while the script runs production. `hybrid` runs the controller first and permits validated model economy orders when it has no bootstrap task. `vlm` disables bootstrap and permits validated model economy orders from the opening. The decision space remains constrained:
 
 - `ATTACK` — attack a visible enemy actor

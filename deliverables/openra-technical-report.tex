@@ -1,0 +1,154 @@
+\documentclass[conference]{IEEEtran}
+\usepackage{fontspec}
+\setmainfont{Times New Roman}
+\setmonofont[Scale=0.85]{Menlo}
+\usepackage{balance}
+\usepackage[hidelinks]{hyperref}
+\hypersetup{
+  pdftitle={Constrained Model Control and Coordinated 2v2 Play in OpenRA},
+  pdfauthor={Levi Bates, Veer Patel, Jonathan Calvert},
+  pdfsubject={CPSC 4420 Technical Report}
+}
+\title{Constrained Model Control and Coordinated 2v2 Play in OpenRA}
+\author{\IEEEauthorblockN{Levi Bates, Veer Patel, and Jonathan Calvert}
+\IEEEauthorblockA{CPSC 4420 Technical Report\\Clemson University}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We built a constrained agent for \textit{Red Alert} that turns text-based game observations into validated native orders. An OpenRA engine extension supplies ally-aware observations and coordinates two allied players. In the winning configuration, the built-in Easy economy managed both allies while a local Gemma 4 E4B variant selected scouting destinations and issued combat orders. Both allies defeated two full Easy AI opponents at replay tick 43{,}273. The engine accepted 253 Gemma orders, including 42 scouting orders and 211 combat attack-moves. No fallback orders were accepted in that match. Earlier runs included a loss with model-directed scouting and a win with a late scripted scouting assist. These observations establish a completed model-controlled tactical win under one configuration.
+
+\end{abstract}
+
+\begin{IEEEkeywords}
+real-time strategy, OpenRA, model-based agents, action validation, multi-agent coordination
+\end{IEEEkeywords}
+
+\section{Introduction}
+Playing a real-time strategy game requires managing production, scouting, and combat under partial information. A model can propose a command using an actor that has gone out of sight, an invalid unit identifier, or resources already committed to production. In team play, each policy also needs a distinct player view and authority over its own units while sharing the simulation with its ally.
+
+We used OpenRA, an open-source engine that supports \textit{Red Alert}~\cite{openra}, and OpenRA-RL, which exposes game observations and native orders to external agents~\cite{openrarl}. Our project contributes a constrained decision interface, deterministic opening and fallback policies, and an engine extension for coordinating two allied players~\cite{project}. We tested whether the system could finish real matches and whether model proposals could be traced to engine-accepted orders. The project uses the name \textit{OpenRA VLM Agent}. The tested implementation sends serialized game state as text and exercises no image-input capability.
+
+\section{System Design}
+\subsection{Observation and control loop}
+The single-player client uses OpenRA-RL's WebSocket/MCP interface. The server relays native operations to a headless OpenRA process through a gRPC bridge. The observation includes owned units and structures, visible enemies, map bounds, and economy and production data. The Python client sends a JSON representation of this state to an OpenAI-compatible endpoint and requests one JSON action. The prompt includes personality guidance and can include feedback about the preceding order.
+
+The controller parses the response and validates the action against the observation. Validation can narrow a selection or substitute a hold. A failed combat request can invoke the deterministic fallback, while a failed sector selection leaves the existing orders in place. The controller then issues the resulting order and advances the simulation. The requested step defaults to 25 ticks and is configurable from 1 to 50. The engine may use an additional dispatch tick, so analyses use the tick returned by the engine.
+
+\begin{figure}[t]
+\centering
+\setlength{\fboxsep}{4pt}
+\begin{tabular}{c}
+\fbox{\parbox{0.82\columnwidth}{\centering\footnotesize
+\textbf{Headless OpenRA}\\Player-specific state and native orders}}\\[1pt]
+\(\updownarrow\)\\[1pt]
+\fbox{\parbox{0.82\columnwidth}{\centering\footnotesize
+\textbf{Transport}\\Single-player MCP or team gRPC}}\\[1pt]
+\(\updownarrow\)\\[1pt]
+\fbox{\parbox{0.82\columnwidth}{\centering\footnotesize
+\textbf{Python controller}\\Model or fallback, bootstrap, validation, logs}}
+\end{tabular}
+\caption{Both entry points use native engine observations and orders. The team coordinator sends orders for both allies in one batch.}
+\label{fig:architecture}
+\end{figure}
+
+\subsection{Action validation and economy}
+Table~\ref{tab:actions} lists the actions supported by the controller shown in Fig.~\ref{fig:architecture}. The client checks actor ownership, attack capability, target visibility, map bounds, and production availability as appropriate. Explicit movement, retreat, or stop orders can select owned noncombat units. Implicit selections exclude them. Engine-level validation provides a second check when an actor or target becomes stale before dispatch.
+
+\begin{table}[t]
+\caption{Policy Action Space}
+\label{tab:actions}
+\centering
+\footnotesize
+\begin{tabular}{@{}lp{0.59\columnwidth}@{}}
+\hline
+\textbf{Action} & \textbf{Effect} \\
+\hline
+\texttt{ATTACK} & Target a visible enemy actor. \\
+\texttt{ATTACK\_MOVE} & Advance to a cell and engage enemies en route. \\
+\texttt{MOVE} & Move selected units to a map cell. \\
+\texttt{RETREAT} & Move selected units toward the friendly base. \\
+\texttt{HOLD} & Stop selected units. \\
+\texttt{WAIT} & Preserve existing orders. \\
+\texttt{BUILD\_UNIT} & Queue an eligible unit type and quantity. \\
+\texttt{BUILD\_STRUCTURE} & Request an available structure. \\
+\texttt{DEPLOY} & Deploy an owned, eligible unit. \\
+\hline
+\end{tabular}
+\end{table}
+
+For a model purchase, the agent subtracts queued commitments and the proposed purchase from verified cash and refinery-delivered ore. It requires a remaining reserve of at least 500 credits and blocks orders when the necessary costs are unavailable. Team observations supply remaining queue costs. The stock client can use full costs for known queued items as a conservative estimate. Each unit order requests at most five units, subject to a projected owned-unit cap of 32. Structures are excluded from the unit cap. The game still checks whether a structure placement is legal.
+
+The \texttt{bootstrap} policy reserves economy for a separate controller. By default, Python deploys the mobile construction vehicle (MCV), builds the base, and trains units. In \texttt{hybrid}, the script runs first and a model economy order can proceed when bootstrap has no competing task. The \texttt{vlm} mode disables bootstrap and gives the model responsibility for the opening under the same order validation rules. All three modes allow the model to propose combat and scouting actions.
+
+\subsection{Personality and fallback}
+The \textit{helpful}, \textit{balanced}, and \textit{selfish} profiles shape the prompt and configure the fallback. All three prioritize defense within 18 cells of the player's own base. Helpful and balanced fallbacks can assist explicitly observed allied actors threatened within 12 and 8 cells, respectively. The selfish profile prioritizes its own forces. These distances govern the fallback and guide the model, whose adherence to them was outside the scope of the evaluation.
+
+\section{Native Team Extension}
+The stock observation interface used in this project exposes one controlled-player view. A player count alone cannot identify allied actors, attribute orders to a slot, or synchronize separate policies. We extended the C\texttt{\#} engine bridge with \texttt{TeamState} and \texttt{TeamAdvance}. Each player receives a controlled-player ID, a relationship roster, and allied units and structures filtered by the engine's shroud and team vision. The bundled map derives from \textit{Doubles} by Nuke'm Bro and assigns fixed allied and opposing slots~\cite{project}.
+
+One coordinator collects both allied orders and submits a single player-tagged batch. The game thread validates the batch before dispatch. It rejects unconfigured player slots, commands using actors owned by another player, and attack targets that are allied, neutral, or outside the issuing player's visibility. A successful call returns observations for both players at the same world tick. After a rejected stale-target batch, the client refreshes state and replans. It stops on uncertain transport failures to avoid retrying orders that might already have taken effect.
+
+With \texttt{RL\_EASY\_ECONOMY=1}, the engine activates Easy's construction, harvesting, production, and base upkeep modules for both controlled slots. The Easy squad manager stays disabled on those slots. The bridge accepts external tactical orders for owned combat units and rejects external production orders and commands to harvesters. The opponents use the full Easy bot.
+
+The team runner supports a step-driven mode and optional wall-clock pacing. In the paced mode, decisions run in background threads while the coordinator continues advancing. The runner revalidates a ready decision against the latest state. When no decision is ready, it issues a hold with an empty selection. This separates the simulation cadence from response completion and makes observation age important to gameplay.
+
+\subsection{Model-directed scouting and combat}
+When the agent has at least ten combat units and sees no live enemy, it offers six less-recently visited map sectors based on observed friendly positions. Gemma chooses a numbered sector, and the agent translates the choice into a native attack-move. The route stays active until contact, arrival, or timeout. Attack-move is also the combat default. Direct attacks remain available to focus an urgent armed threat. Wrecks are omitted from the tactical observation and do not count as contact.
+
+\section{Evaluation Method}
+We evaluated the native economy handoff on live game instances and ran multiple fixed-team 2v2 episodes. The final comparison runs used the same map, fixed England and Russia slots on both teams, two full Easy opponents, and Helpful profiles for both allied model policies. The Python economy controller was disabled in the native economy runs. The nominal advance was 50 ticks per turn and the runner used 0.7 seconds between batches, plus processing overhead. The local model was a quantized Gemma 4 E4B variant served through a compatible endpoint. Engine randomness was not fixed across runs.
+
+The recorder logs proposed actions, validation adjustments, queued actions, and accepted advances. For the native economy runs, an accepted model order requires a model-attributed queued action and a successful advance for that player and turn. Scouting orders are attack-moves carrying the sector-choice label. Accepted orders measure delivery to the engine. Kills and losses are team counters and include the effects of native static defenses. Terminal ticks in Table~\ref{tab:matches} come from finalized replays. Turn-capped games use the last reported world tick.
+
+\section{Results}
+\begin{table}[t]
+\caption{Selected 2v2 Runs With Native Easy Economy}
+\label{tab:matches}
+\centering
+\footnotesize
+\begin{tabular}{@{}p{0.50\columnwidth}lr@{}}
+\hline
+\textbf{Allied tactical policy} & \textbf{Result} & \textbf{Tick}\\
+\hline
+Scripted comparison & Turn cap & 22{,}703\\
+Gemma comparison & Turn cap & 22{,}953\\
+Gemma with late scripted scout & Win & 55{,}954\\
+Gemma scouting, direct attacks & Loss & 33{,}109\\
+Gemma scouting, attack-move & Win & 43{,}273\\
+\hline
+\end{tabular}
+\end{table}
+
+\subsection{Native economy and team checks}
+The offline suite collected 40 tests, with 35 passing and 5 opt-in tests skipped. All four live team tests passed when enabled with native Easy economy. Both controlled slots built refineries, fielded harvesters, and trained combat units while Python sent empty batches. The engine rejected external production and harvester commands and accepted a combat-unit order. The other tests covered visibility, shared ticks, and rejection of cross-owner commands, allied targets, and unconfigured slots. An earlier scripted Normal-AI 2v2 also ran to completion as an integration smoke test.
+
+\subsection{Gameplay outcomes}
+The capped comparison recorded 170 enemy units killed and 113 friendly losses with Gemma, versus 83 killed and 200 lost with scripted tactics. Both matches reached the 450-turn cap. In the first uncapped win, the armies stalled with no enemies in view. Four accepted orders from a temporary scouting policy restored contact and Gemma directed the final engagement, making that an assisted result.
+
+With model-directed scouting and a direct-attack-oriented combat prompt, Gemma issued all 105 accepted orders, including 14 scouting choices. Thirteen direct attacks targeted unarmed tank wrecks. Both allies lost their last construction yards around tick 26{,}000. The final run retained model-directed scouting, made attack-move the combat default, and excluded wrecks from the contact signal. Both allies won at replay tick 43{,}273 after 850 coordinated turns. All 253 accepted tactical orders came from Gemma, with 42 logged as scouting and 211 as combat attack-moves. No fallback orders were accepted and the run used no manual intervention~\cite{replay}.
+
+\balance
+\section{Limitations and Reproduction}
+The final replay shows that this configuration can win against Easy on the selected map. The results come from one match per final configuration. The different combat prompts, wreck handling, and uncontrolled engine randomness prevent an estimate of win rate or attribution of the win to one change. Evaluation across repeated initial seeds, additional maps, and harder opponents would test how well the configuration generalizes.
+
+The project repository contains both Python runners, maps, protocol definitions, and the engine patches~\cite{project}. The team image targets ARM64 Docker. To run the winning configuration, enable \texttt{RL\_EASY\_ECONOMY=1}, load the packaged benchmark map, assign two full Easy opponents, and run \texttt{run\_team.py} with \verb|--no-bootstrap|, \verb|--economy-control bootstrap|, and \verb|--realtime|. Set both personalities to Helpful and set both runtime caps to zero for a full match. The submission includes the exact map and native replay~\cite{replay}. The older demo video depicts a scripted single-player episode~\cite{demo}.
+
+\section{Conclusion}
+The native bridge coordinated two allied policies in one simulation and enforced separate tactical and economic responsibilities. Gemma chose scouting destinations and issued combat attack-moves, while the native Easy modules supplied the armies and managed the bases. The replay and per-player order records verify a completed, unassisted tactical win against two Easy opponents in the tested configuration.
+
+\begin{thebibliography}{00}
+\bibitem{openra}
+OpenRA contributors, \textit{OpenRA: Classic strategy games rebuilt for the modern era}. [Online]. Available: \url{https://www.openra.net/}
+\bibitem{openrarl}
+OpenRA-RL contributors, \textit{OpenRA-RL}, source repository. [Online]. Available: \url{https://github.com/yxc20089/OpenRA-RL}
+\bibitem{project}
+L. Bates, V. Patel, and J. Calvert, \textit{OpenRA VLM Agent}, project source and documentation, revision \texttt{cf7a620}, 2026. [Online]. Available: \url{https://github.com/levib4231/CPSC4200-VLMRTS/tree/cf7a62033b91f42e3123d4a8a3867a764d8576bb}
+\bibitem{replay}
+L. Bates, V. Patel, and J. Calvert, \textit{OpenRA native Easy economy 2v2}, verified replay and benchmark map, Nov. 2026. [Online]. Available: \url{https://github.com/levib4231/CPSC4200-VLMRTS/tree/main/deliverables}
+\bibitem{demo}
+L. Bates, V. Patel, and J. Calvert, \textit{Agent vs. OpenRA Normal AI}, demonstration clip and replay, Nov. 2026. [Online]. Available: \url{https://github.com/levib4231/CPSC4200-VLMRTS/releases/tag/gameplay-demo-2026-11-12}
+\end{thebibliography}
+
+\end{document}
